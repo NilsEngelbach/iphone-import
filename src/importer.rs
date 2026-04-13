@@ -15,12 +15,12 @@ pub struct ImportArgs {
     pub skip_existing: bool,
 }
 
-#[derive(Debug)]
-struct PhotoItem {
-    object_id: String,
-    filename: String,
-    size: u64,
-    taken: Option<DateTime<Utc>>,
+#[derive(Debug, Clone)]
+pub struct PhotoItem {
+    pub object_id: String,
+    pub filename: String,
+    pub size: u64,
+    pub taken: Option<DateTime<Utc>>,
 }
 
 pub fn run_import(device_id: &str, args: ImportArgs) -> Result<()> {
@@ -114,7 +114,7 @@ pub fn run_import(device_id: &str, args: ImportArgs) -> Result<()> {
 
 /// Walk the device object tree to find the DCIM folder.
 /// iPhone structure: DEVICE -> Internal Storage -> DCIM
-fn find_dcim(content: &wpd::IPortableDeviceContent) -> Result<String> {
+pub fn find_dcim(content: &wpd::IPortableDeviceContent) -> Result<String> {
     // Start from the device root (WPD_DEVICE_OBJECT_ID = "DEVICE")
     let root_children = wpd::list_children(content, "DEVICE")?;
 
@@ -153,7 +153,7 @@ fn find_dcim(content: &wpd::IPortableDeviceContent) -> Result<String> {
 /// Enumerate DCIM subfolders in reverse-alphabetical order (101APPLE > 100APPLE),
 /// collect photo/video items newest-first, stop when `limit` is reached or all
 /// items before `since` are exhausted.
-fn collect_photos(
+pub fn collect_photos(
     content: &wpd::IPortableDeviceContent,
     dcim_id: &str,
     limit: usize,
@@ -241,7 +241,7 @@ fn collect_photos(
 
 // ── Utilities ─────────────────────────────────────────────────────────────────
 
-fn filetime_to_datetime(filetime: i64) -> DateTime<Utc> {
+pub fn filetime_to_datetime(filetime: i64) -> DateTime<Utc> {
     // FILETIME: 100-nanosecond intervals since 1601-01-01 00:00:00 UTC
     // Unix epoch: 1970-01-01 — offset is 116444736000000000 * 100ns intervals
     const EPOCH_DIFF: i64 = 116_444_736_000_000_000;
@@ -253,7 +253,7 @@ fn filetime_to_datetime(filetime: i64) -> DateTime<Utc> {
         .unwrap_or_else(Utc::now)
 }
 
-fn renamed_filename(original: &str, taken: Option<DateTime<Utc>>) -> String {
+pub fn renamed_filename(original: &str, taken: Option<DateTime<Utc>>) -> String {
     if let Some(dt) = taken {
         let prefix = dt.format("%Y-%m-%d_%H-%M-%S");
         format!("{}_{}", prefix, original)

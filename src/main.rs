@@ -1,6 +1,7 @@
 mod cli;
 mod device;
 mod importer;
+mod tui;
 mod wpd;
 
 use anyhow::Result;
@@ -29,7 +30,19 @@ fn main() -> Result<()> {
 }
 
 fn run(args: Args) -> Result<()> {
-    // Discover connected iPhone
+    // If no action flags are given, launch the interactive TUI.
+    // Action flags: --count, --since, --list, --dry-run, --list-devices
+    let use_cli = args.count.is_some()
+        || args.since.is_some()
+        || args.list
+        || args.dry_run
+        || args.list_devices;
+
+    if !use_cli {
+        return tui::run(args.device);
+    }
+
+    // ── CLI path ──────────────────────────────────────────────────────────────
     let devices = device::list_devices()?;
 
     if devices.is_empty() {
@@ -46,14 +59,12 @@ fn run(args: Args) -> Result<()> {
         return Ok(());
     }
 
-    // Pick device (first iPhone, or by index)
     let device_info = if let Some(idx) = args.device {
         devices
             .into_iter()
             .nth(idx)
             .ok_or_else(|| anyhow::anyhow!("Device index out of range"))?
     } else {
-        // Prefer a device whose name contains "iPhone" or "Apple"
         let preferred = devices
             .iter()
             .position(|d| {

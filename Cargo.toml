@@ -13,6 +13,8 @@ chrono = { version = "0.4", features = ["serde"] }
 indicatif = "0.17"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
+ratatui = "0.29"
+crossterm = "0.28"
 
 [dependencies.windows]
 version = "0.61"
