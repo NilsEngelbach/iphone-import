@@ -136,26 +136,96 @@ fn find_dcim_bfs(
     content: &wpd::IPortableDeviceContent,
     properties: &wpd::IPortableDeviceProperties,
     root: &str,
-    max_depth: usize,
+    _max_depth: usize,
 ) -> Option<String> {
-    let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
-    queue.push_back((root.to_string(), 0));
+    // We do a strict 2-level walk (never touch photo files).
+    // iPhone structures seen in the wild:
+    //   A) DEVICE → <storage obj> → DCIM → 100APPLE/…     (classic)
+    //   B) DEVICE → DCIM → 201401_a/…                      (flat, newer iOS)
+    //   C) DEVICE → <storage obj> → 201401_a/…             (DCIM-less flat)
+    //
+    // Strategy:
+    //   1. Check level-1 children for "DCIM" or photo-folder pattern.
+    //   2. For each level-1 child check its children for same.
+    //   3. If we find "DCIM" return it; if we find photo-folder pattern
+    //      return the *parent* (it acts as the DCIM container).
 
-    while let Some((id, depth)) = queue.pop_front() {
-        if depth > max_depth {
-            continue;
-        }
-        let children = wpd::list_children(content, &id).unwrap_or_default();
-        for child_id in children {
-            let name = wpd::read_name(properties, &child_id)
-                .unwrap_or_default();
-            if name.eq_ignore_ascii_case("DCIM") {
-                return Some(child_id);
-            }
-            queue.push_back((child_id, depth + 1));
+    let level1 = wpd::list_children(content, root).unwrap_or_default();
+
+    // Pass 1 — look for an explicit DCIM node at level 1
+    for id1 in &level1 {
+        let name1 = wpd::read_name(properties, id1).unwrap_or_default();
+        if name1.eq_ignore_ascii_case("DCIM") {
+            return Some(id1.clone());
         }
     }
+
+    // Pass 2 — look inside each level-1 child
+    for id1 in &level1 {
+        let level2 = wpd::list_children(content, id1).unwrap_or_default();
+        let mut photo_folder_count = 0usize;
+        let mut dcim_found: Option<String> = None;
+
+        for id2 in &level2 {
+            let name2 = wpd::read_name(properties, id2).unwrap_or_default();
+            if name2.eq_ignore_ascii_case("DCIM") {
+                dcim_found = Some(id2.clone());
+                break;
+            }
+            // Matches Apple roll-folder pattern: 6 digits + "_" + letter(s), e.g. 201401_a
+            if looks_like_photo_folder(&name2) {
+                photo_folder_count += 1;
+            }
+        }
+
+        if let Some(dcim_id) = dcim_found {
+            return Some(dcim_id);
+        }
+        // If most children look like photo roll folders, treat this node as the DCIM container
+        if photo_folder_count >= 2 {
+            return Some(id1.clone());
+        }
+    }
+
+    // Pass 3 — level-1 itself contains photo-roll folders (structure B without explicit DCIM)
+    {
+        let mut photo_folder_count = 0usize;
+        for id1 in &level1 {
+            let name1 = wpd::read_name(properties, id1).unwrap_or_default();
+            if looks_like_photo_folder(&name1) {
+                photo_folder_count += 1;
+            }
+        }
+        if photo_folder_count >= 2 {
+            // root itself is the DCIM-equivalent container
+            return Some(root.to_string());
+        }
+    }
+
     None
+}
+
+/// Returns true for Apple camera roll folder names like "201401_a", "100APPLE", "101APPLE".
+fn looks_like_photo_folder(name: &str) -> bool {
+    let b = name.as_bytes();
+    // Classic: 100APPLE … 999APPLE (3 digits + letters)
+    if b.len() >= 4 && b[..3].iter().all(|c| c.is_ascii_digit()) && b[3..].iter().all(|c| c.is_ascii_alphabetic()) {
+        return true;
+    }
+    // Newer iOS: 201401_a, 202312_b, … (6 digits + "_" + letters)
+    if b.len() >= 8 {
+        let underscore_pos = b[6..].iter().position(|&c| c == b'_');
+        if let Some(u) = underscore_pos {
+            let u = u + 6;
+            if b[..6].iter().all(|c| c.is_ascii_digit())
+                && u + 1 < b.len()
+                && b[u + 1..].iter().all(|c| c.is_ascii_alphabetic())
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Dump the raw WPD object tree to stdout — useful for diagnosing device structure.
@@ -187,6 +257,44 @@ fn dump_node(content: &wpd::IPortableDeviceContent, id: &str, depth: usize) {
 
 // ── Photo collection ──────────────────────────────────────────────────────────
 
+/// A DCIM roll folder (e.g. "201401_a" or "100APPLE").
+#[derive(Debug, Clone)]
+pub struct FolderItem {
+    pub folder_id: String,
+    pub name: String,
+}
+
+/// List DCIM roll folders sorted newest-first (descending name).
+/// This is cheap: only one `list_children` call + one `read_name` per folder.
+pub fn list_dcim_folders(
+    content: &wpd::IPortableDeviceContent,
+    dcim_id: &str,
+) -> Result<Vec<FolderItem>> {
+    let properties = wpd::get_properties(content)?;
+    let folder_ids = wpd::list_children(content, dcim_id)?;
+    let mut named: Vec<FolderItem> = folder_ids
+        .into_iter()
+        .map(|id| {
+            let name = wpd::read_name(&properties, &id).unwrap_or_else(|| id.clone());
+            FolderItem { folder_id: id, name }
+        })
+        .collect();
+    named.sort_by(|a, b| b.name.cmp(&a.name)); // newest-first
+    Ok(named)
+}
+
+/// Collect photos from a specific set of folder IDs (by index into a folder list).
+/// `progress_cb(folders_done, folders_total, photos_found)`
+pub fn collect_photos_from_folders(
+    content: &wpd::IPortableDeviceContent,
+    folders: &[FolderItem],
+    limit: usize,
+    since: Option<&NaiveDate>,
+    progress_cb: &mut dyn FnMut(usize, usize, usize),
+) -> Result<Vec<PhotoItem>> {
+    collect_photos_inner(content, folders, limit, since, progress_cb)
+}
+
 /// Enumerate DCIM subfolders in reverse-alphabetical order (101APPLE > 100APPLE),
 /// collect photo/video items newest-first, stop when `limit` is reached or all
 /// items before `since` are exhausted.
@@ -209,34 +317,25 @@ pub fn collect_photos_with_progress(
     since: Option<&NaiveDate>,
     progress_cb: &mut dyn FnMut(usize, usize, usize),
 ) -> Result<Vec<PhotoItem>> {
-    let mut folders = wpd::list_children(content, dcim_id)?;
+    let folders = list_dcim_folders(content, dcim_id)?;
+    collect_photos_inner(content, &folders, limit, since, progress_cb)
+}
 
-    // Sort descending so highest-numbered folder (newest) comes first
-    folders.sort_by(|a, b| {
-        // Try to get folder names for sorting; fall back to object ID string sort
-        b.cmp(a)
-    });
-
-    // But we want to sort by actual folder name, not object ID.
-    // Fetch names and sort by name descending.
-    let mut named_folders: Vec<(String, String)> = Vec::new(); // (name, id)
-    for folder_id in &folders {
-        let props = wpd::read_properties(content, folder_id).unwrap_or_default();
-        let name = props
-            .name
-            .or(props.original_filename)
-            .unwrap_or_else(|| folder_id.clone());
-        named_folders.push((name, folder_id.clone()));
-    }
-    named_folders.sort_by(|a, b| b.0.cmp(&a.0)); // descending by name
+fn collect_photos_inner(
+    content: &wpd::IPortableDeviceContent,
+    named_folders: &[FolderItem],
+    limit: usize,
+    since: Option<&NaiveDate>,
+    progress_cb: &mut dyn FnMut(usize, usize, usize),
+) -> Result<Vec<PhotoItem>> {
 
     let mut results: Vec<PhotoItem> = Vec::new();
     let total_folders = named_folders.len();
 
-    'outer: for (folder_idx, (_folder_name, folder_id)) in named_folders.iter().enumerate() {
+    'outer: for (folder_idx, folder) in named_folders.iter().enumerate() {
         let mut file_items: Vec<PhotoItem> = Vec::new();
 
-        let children = wpd::list_children(content, folder_id).unwrap_or_default();
+        let children = wpd::list_children(content, &folder.folder_id).unwrap_or_default();
 
         for child_id in &children {
             let props = wpd::read_properties(content, child_id).unwrap_or_default();

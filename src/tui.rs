@@ -1,7 +1,7 @@
 /// Interactive TUI for iphone-import.
 ///
 /// Flow:
-///   DeviceSelect  →  Scanning  →  PhotoList  →  DestInput  →  Importing  →  Done
+///   DeviceSelect  →  Scanning  →  FolderSelect  →  PhotoScan  →  PhotoList  →  DestInput  →  Importing  →  Done
 use anyhow::Result;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -28,7 +28,7 @@ use std::{
 
 use crate::{
     device::{self, DeviceInfo},
-    importer::{self, PhotoItem, renamed_filename},
+    importer::{self, FolderItem, PhotoItem, renamed_filename},
     wpd,
 };
 
@@ -48,27 +48,45 @@ enum Screen {
         list_state: ListState,
         error: Option<String>,
     },
+    /// Fast scan: find DCIM and list roll folders (no photo metadata).
     Scanning {
         device_id: String,
         device_name: String,
         spinner_tick: u8,
         started: Instant,
-        /// Receives the scan result from the background thread.
+        rx: mpsc::Receiver<ScanMsg>,
+        status: String,
+    },
+    /// User picks which roll folders to import from.
+    FolderSelect {
+        device_id: String,
+        device_name: String,
+        folders: Vec<SelectableFolder>,
+        list_state: ListState,
+        rename: bool,
+    },
+    /// Second scan: read photo metadata only from the selected folders.
+    PhotoScan {
+        device_id: String,
+        device_name: String,
+        spinner_tick: u8,
+        started: Instant,
         rx: mpsc::Receiver<ScanMsg>,
         status: String,
         folders_done: usize,
         folders_total: usize,
         photos_found: usize,
+        rename: bool,
     },
     PhotoList {
         device_id: String,
         items: Vec<SelectableItem>,
         table_state: TableState,
-        /// true = all selected by default (toggle off unwanted)
         rename: bool,
     },
     DestInput {
         device_id: String,
+        all_items: Vec<SelectableItem>,
         selected_items: Vec<PhotoItem>,
         rename: bool,
         input: String,
@@ -76,7 +94,7 @@ enum Screen {
         error: Option<String>,
     },
     Importing {
-        items: Vec<(PhotoItem, PathBuf)>, // (item, dest_path)
+        items: Vec<(PhotoItem, PathBuf)>,
         progress: usize,
         total: usize,
         log: Vec<String>,
@@ -85,6 +103,11 @@ enum Screen {
         skipped: usize,
         failed: usize,
     },
+}
+
+struct SelectableFolder {
+    folder: FolderItem,
+    selected: bool,
 }
 
 struct SelectableItem {
@@ -124,9 +147,6 @@ pub fn run(preselected_device: Option<usize>) -> Result<()> {
             started: Instant::now(),
             rx,
             status: String::new(),
-            folders_done: 0,
-            folders_total: 0,
-            photos_found: 0,
         }
     } else if devices.len() == 1 {
         let d = &devices[0];
@@ -138,9 +158,6 @@ pub fn run(preselected_device: Option<usize>) -> Result<()> {
             started: Instant::now(),
             rx,
             status: String::new(),
-            folders_done: 0,
-            folders_total: 0,
-            photos_found: 0,
         }
     } else {
         let mut ls = ListState::default();
@@ -256,9 +273,6 @@ fn tick_update(app: &mut App) -> Result<()> {
                             started: Instant::now(),
                             rx,
                             status: String::new(),
-                            folders_done: 0,
-                            folders_total: 0,
-                            photos_found: 0,
                         };
                     }
                 }
@@ -269,49 +283,32 @@ fn tick_update(app: &mut App) -> Result<()> {
     match &mut app.screen {
         Screen::Scanning {
             device_id,
-            device_name: _,
+            device_name,
             spinner_tick,
             rx,
             status,
-            folders_done,
-            folders_total,
-            photos_found,
             ..
         } => {
             *spinner_tick = spinner_tick.wrapping_add(1);
-
-            // Drain all pending messages from the scan thread (non-blocking).
             loop {
                 match rx.try_recv() {
-                    Ok(ScanMsg::Status(s)) => {
-                        *status = s;
-                    }
-                    Ok(ScanMsg::Progress(done, total, found)) => {
-                        *folders_done = done;
-                        *folders_total = total;
-                        *photos_found = found;
-                    }
-                    Ok(ScanMsg::Done(Ok(photos))) => {
-                        let device_id = device_id.clone();
-                        let mut ts = TableState::default();
-                        if !photos.is_empty() {
-                            ts.select(Some(0));
-                        }
-                        app.screen = Screen::PhotoList {
-                            device_id,
-                            items: photos
+                    Ok(ScanMsg::Status(s)) => { *status = s; }
+                    Ok(ScanMsg::Folders(Ok(folders))) => {
+                        let mut ls = ListState::default();
+                        if !folders.is_empty() { ls.select(Some(0)); }
+                        app.screen = Screen::FolderSelect {
+                            device_id: device_id.clone(),
+                            device_name: device_name.clone(),
+                            folders: folders
                                 .into_iter()
-                                .map(|p| SelectableItem {
-                                    photo: p,
-                                    selected: true,
-                                })
+                                .map(|f| SelectableFolder { folder: f, selected: true })
                                 .collect(),
-                            table_state: ts,
+                            list_state: ls,
                             rename: false,
                         };
                         break;
                     }
-                    Ok(ScanMsg::Done(Err(e))) => {
+                    Ok(ScanMsg::Folders(Err(e))) | Ok(ScanMsg::Done(Err(e))) => {
                         let mut ls = ListState::default();
                         let devices = device::list_devices().unwrap_or_default();
                         if !devices.is_empty() { ls.select(Some(0)); }
@@ -323,6 +320,74 @@ fn tick_update(app: &mut App) -> Result<()> {
                         app.last_device_poll = Instant::now();
                         break;
                     }
+                    Ok(ScanMsg::Progress(..)) | Ok(ScanMsg::Done(Ok(_))) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let mut ls = ListState::default();
+                        let devices = device::list_devices().unwrap_or_default();
+                        if !devices.is_empty() { ls.select(Some(0)); }
+                        app.screen = Screen::DeviceSelect {
+                            devices,
+                            list_state: ls,
+                            error: Some("Scan thread crashed unexpectedly.".into()),
+                        };
+                        app.last_device_poll = Instant::now();
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+        }
+
+        Screen::PhotoScan {
+            device_id,
+            device_name: _,
+            spinner_tick,
+            rx,
+            status,
+            folders_done,
+            folders_total,
+            photos_found,
+            rename,
+            ..
+        } => {
+            *spinner_tick = spinner_tick.wrapping_add(1);
+            loop {
+                match rx.try_recv() {
+                    Ok(ScanMsg::Status(s)) => { *status = s; }
+                    Ok(ScanMsg::Progress(done, total, found)) => {
+                        *folders_done = done;
+                        *folders_total = total;
+                        *photos_found = found;
+                    }
+                    Ok(ScanMsg::Done(Ok(photos))) => {
+                        let device_id = device_id.clone();
+                        let rename = *rename;
+                        let mut ts = TableState::default();
+                        if !photos.is_empty() { ts.select(Some(0)); }
+                        app.screen = Screen::PhotoList {
+                            device_id,
+                            items: photos
+                                .into_iter()
+                                .map(|p| SelectableItem { photo: p, selected: true })
+                                .collect(),
+                            table_state: ts,
+                            rename,
+                        };
+                        break;
+                    }
+                    Ok(ScanMsg::Done(Err(e))) | Ok(ScanMsg::Folders(Err(e))) => {
+                        let mut ls = ListState::default();
+                        let devices = device::list_devices().unwrap_or_default();
+                        if !devices.is_empty() { ls.select(Some(0)); }
+                        app.screen = Screen::DeviceSelect {
+                            devices,
+                            list_state: ls,
+                            error: Some(format!("{:#}", e)),
+                        };
+                        app.last_device_poll = Instant::now();
+                        break;
+                    }
+                    Ok(ScanMsg::Folders(Ok(_))) => {}
                     Err(mpsc::TryRecvError::Disconnected) => {
                         let mut ls = ListState::default();
                         let devices = device::list_devices().unwrap_or_default();
@@ -393,17 +458,17 @@ fn tick_update(app: &mut App) -> Result<()> {
 }
 
 enum ScanMsg {
-    /// Short status string shown while no folder progress is available yet.
     Status(String),
-    /// Intermediate progress: (folders_done, folders_total, photos_found)
+    /// Folder-list scan complete: list of roll folders.
+    Folders(Result<Vec<FolderItem>>),
+    /// Photo scan progress: (folders_done, folders_total, photos_found)
     Progress(usize, usize, usize),
-    /// Final result
+    /// Photo scan complete.
     Done(Result<Vec<PhotoItem>>),
 }
 
-/// Spawn a background thread that scans the device.
-/// Sends `ScanMsg::Progress` updates as each DCIM folder is processed,
-/// then `ScanMsg::Done` with the final result.
+/// Spawn a background thread that opens the device, finds DCIM, and lists roll folders.
+/// Cheap: no photo metadata is read.
 fn spawn_scan(device_id: String) -> mpsc::Receiver<ScanMsg> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -413,26 +478,48 @@ fn spawn_scan(device_id: String) -> mpsc::Receiver<ScanMsg> {
                 windows::Win32::System::Com::COINIT_MULTITHREADED,
             );
         }
-
-        let tx_prog = tx.clone();
-        let result = (|| {
-            let _ = tx_prog.send(ScanMsg::Status("Opening device…".into()));
+        let tx2 = tx.clone();
+        let result: Result<Vec<FolderItem>> = (|| {
+            let _ = tx2.send(ScanMsg::Status("Opening device…".into()));
             let device = wpd::open_device(&device_id)?;
-            let _ = tx_prog.send(ScanMsg::Status("Finding DCIM folder…".into()));
             let content = wpd::get_content(&device)?;
+            let _ = tx2.send(ScanMsg::Status("Finding DCIM folder…".into()));
             let dcim_id = importer::find_dcim(&content)?;
-            let _ = tx_prog.send(ScanMsg::Status("Reading photo list…".into()));
-            importer::collect_photos_with_progress(
+            let _ = tx2.send(ScanMsg::Status("Listing folders…".into()));
+            importer::list_dcim_folders(&content, &dcim_id)
+        })();
+        unsafe { windows::Win32::System::Com::CoUninitialize() };
+        let _ = tx.send(ScanMsg::Folders(result));
+    });
+    rx
+}
+
+/// Spawn a background thread that reads photo metadata from the given folders.
+fn spawn_photo_scan(device_id: String, folders: Vec<FolderItem>) -> mpsc::Receiver<ScanMsg> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            );
+        }
+        let tx2 = tx.clone();
+        let result: Result<Vec<PhotoItem>> = (|| {
+            let _ = tx2.send(ScanMsg::Status("Opening device…".into()));
+            let device = wpd::open_device(&device_id)?;
+            let content = wpd::get_content(&device)?;
+            let _ = tx2.send(ScanMsg::Status("Reading photos…".into()));
+            importer::collect_photos_from_folders(
                 &content,
-                &dcim_id,
+                &folders,
                 usize::MAX,
                 None,
                 &mut |done, total, found| {
-                    let _ = tx_prog.send(ScanMsg::Progress(done, total, found));
+                    let _ = tx2.send(ScanMsg::Progress(done, total, found));
                 },
             )
         })();
-
         unsafe { windows::Win32::System::Com::CoUninitialize() };
         let _ = tx.send(ScanMsg::Done(result));
     });
@@ -498,9 +585,6 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
                             started: Instant::now(),
                             rx,
                             status: String::new(),
-                            folders_done: 0,
-                            folders_total: 0,
-                            photos_found: 0,
                         };
                     }
                 }
@@ -508,8 +592,74 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
             }
         }
 
-        // ── Scanning: no interaction ─────────────────────────────────────────
-        Screen::Scanning { .. } => {}
+        // ── Scanning / PhotoScan: no interaction ────────────────────────────
+        Screen::Scanning { .. } | Screen::PhotoScan { .. } => {}
+
+        // ── Folder select ─────────────────────────────────────────────────────
+        Screen::FolderSelect {
+            device_id,
+            device_name,
+            folders,
+            list_state,
+            rename,
+        } => {
+            let len = folders.len();
+            match code {
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let i = list_state.selected().unwrap_or(0);
+                    list_state.select(Some((i + 1).min(len.saturating_sub(1))));
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    let i = list_state.selected().unwrap_or(0);
+                    list_state.select(Some(i.saturating_sub(1)));
+                }
+                KeyCode::Char(' ') => {
+                    if let Some(i) = list_state.selected() {
+                        folders[i].selected = !folders[i].selected;
+                    }
+                }
+                KeyCode::Char('a') => {
+                    let all = folders.iter().all(|f| f.selected);
+                    for f in folders.iter_mut() { f.selected = !all; }
+                }
+                KeyCode::Char('r') => {
+                    *rename = !*rename;
+                }
+                KeyCode::Esc => {
+                    // Back to device select
+                    let mut ls = ListState::default();
+                    let devices = device::list_devices().unwrap_or_default();
+                    if !devices.is_empty() { ls.select(Some(0)); }
+                    app.screen = Screen::DeviceSelect {
+                        devices,
+                        list_state: ls,
+                        error: None,
+                    };
+                }
+                KeyCode::Enter => {
+                    let selected_folders: Vec<FolderItem> = folders
+                        .iter()
+                        .filter(|f| f.selected)
+                        .map(|f| f.folder.clone())
+                        .collect();
+                    if selected_folders.is_empty() { return Ok(()); }
+                    let rx = spawn_photo_scan(device_id.clone(), selected_folders);
+                    app.screen = Screen::PhotoScan {
+                        device_id: device_id.clone(),
+                        device_name: device_name.clone(),
+                        spinner_tick: 0,
+                        started: Instant::now(),
+                        rx,
+                        status: String::new(),
+                        folders_done: 0,
+                        folders_total: 0,
+                        photos_found: 0,
+                        rename: *rename,
+                    };
+                }
+                _ => {}
+            }
+        }
 
         // ── Photo list ────────────────────────────────────────────────────────
         Screen::PhotoList {
@@ -542,6 +692,15 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
                 KeyCode::Char('r') => {
                     *rename = !*rename;
                 }
+                // Deselect everything older than (below) the current row.
+                // Photos are sorted newest-first, so rows > cursor are older.
+                KeyCode::Char('o') => {
+                    if let Some(i) = table_state.selected() {
+                        for item in items.iter_mut().skip(i + 1) {
+                            item.selected = false;
+                        }
+                    }
+                }
                 KeyCode::Enter => {
                     let selected: Vec<PhotoItem> = items
                         .iter()
@@ -554,15 +713,17 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
                     let device_id = device_id.clone();
                     let rename = *rename;
                     let default_dest = dirs_next_dest();
+                    // Move all items to DestInput for back-navigation
+                    let all_items = std::mem::take(items);
                     app.screen = Screen::DestInput {
                         device_id,
+                        all_items,
                         selected_items: selected,
                         rename,
                         input: default_dest,
                         cursor_pos: 0,
                         error: None,
                     };
-                    // Move cursor to end
                     if let Screen::DestInput { input, cursor_pos, .. } = &mut app.screen {
                         *cursor_pos = input.len();
                     }
@@ -574,6 +735,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
         // ── Destination input ─────────────────────────────────────────────────
         Screen::DestInput {
             device_id,
+            all_items,
             selected_items,
             rename,
             input,
@@ -608,23 +770,19 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
                 KeyCode::Home => *cursor_pos = 0,
                 KeyCode::End => *cursor_pos = input.len(),
                 KeyCode::Esc => {
-                    // Go back by re-scanning the device.
-                    let did = device_id.clone();
-                    let dname = did.clone(); // device name not stored here; use id as fallback
+                    // Go back to photo list without re-scanning
+                    let device_id = device_id.clone();
                     let rename = *rename;
-                    let rx = spawn_scan(did.clone());
-                    app.screen = Screen::Scanning {
-                        device_id: did,
-                        device_name: dname,
-                        spinner_tick: 0,
-                        started: Instant::now(),
-                        rx,
-                        status: String::new(),
-                        folders_done: 0,
-                        folders_total: 0,
-                        photos_found: 0,
+                    let items = std::mem::take(all_items);
+                    let mut ts = TableState::default();
+                    if !items.is_empty() { ts.select(Some(0)); }
+                    app.screen = Screen::PhotoList {
+                        device_id,
+                        items,
+                        table_state: ts,
+                        rename,
                     };
-                    let _ = rename; // preserved in Scanning→PhotoList flow
+                    return Ok(());
                 }
                 KeyCode::Enter => {
                     let dest = PathBuf::from(input.trim());
@@ -701,6 +859,15 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             spinner_tick,
             started,
             status,
+            ..
+        } => {
+            render_scanning(f, area, device_name, *spinner_tick, started.elapsed(), status, 0, 0, 0);
+        }
+        Screen::PhotoScan {
+            device_name,
+            spinner_tick,
+            started,
+            status,
             folders_done,
             folders_total,
             photos_found,
@@ -725,6 +892,9 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             ..
         } => {
             render_dest_input(f, area, selected_items.len(), *rename, input, *cursor_pos, error.as_deref());
+        }
+        Screen::FolderSelect { folders, list_state, rename, .. } => {
+            render_folder_select(f, area, folders, list_state, *rename);
         }
         Screen::Importing {
             items: _,
@@ -823,6 +993,81 @@ fn render_device_select(
         Paragraph::new("  ↑/↓ navigate   Enter select   q quit")
             .style(Style::default().fg(DIM)),
         chunks[3],
+    );
+}
+
+// ── Folder select screen ──────────────────────────────────────────────────────
+
+fn render_folder_select(
+    f: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    folders: &[SelectableFolder],
+    list_state: &mut ListState,
+    rename: bool,
+) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(0), Constraint::Length(2)])
+        .split(area);
+
+    let sel_count = folders.iter().filter(|f| f.selected).count();
+    let rename_label = if rename { "ON" } else { "OFF" };
+    f.render_widget(
+        Paragraph::new(vec![Line::from(vec![
+            Span::styled("  iPhone Import  ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("  {} / {} folders selected  ", sel_count, folders.len()),
+                Style::default().fg(Color::White),
+            ),
+            Span::styled(
+                format!("  rename: {}  ", rename_label),
+                Style::default().fg(if rename { OK } else { DIM }),
+            ),
+        ])])
+        .block(Block::default().borders(Borders::BOTTOM).border_style(Style::default().fg(ACCENT))),
+        chunks[0],
+    );
+
+    let items: Vec<ListItem> = folders
+        .iter()
+        .map(|sf| {
+            let check = if sf.selected { "☑" } else { "☐" };
+            let check_style = if sf.selected {
+                Style::default().fg(OK)
+            } else {
+                Style::default().fg(DIM)
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!(" {} ", check), check_style),
+                Span::styled(sf.folder.name.as_str(), Style::default().fg(Color::White)),
+            ]))
+        })
+        .collect();
+
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(ACCENT))
+                .title(" Select Folders to Import "),
+        )
+        .highlight_style(
+            Style::default()
+                .bg(HIGHLIGHT_BG)
+                .fg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▶ ");
+
+    f.render_stateful_widget(list, chunks[1], list_state);
+
+    f.render_widget(
+        Paragraph::new(
+            "  ↑/↓ navigate   Space toggle   a select all/none   r toggle rename   Enter scan selected   Esc back   q quit",
+        )
+        .style(Style::default().fg(DIM)),
+        chunks[2],
     );
 }
 
@@ -989,7 +1234,7 @@ fn render_photo_list(
     // Help bar
     f.render_widget(
         Paragraph::new(
-            "  ↑/↓ navigate   Space toggle   a select all/none   r toggle rename   Enter confirm   q quit",
+            "  ↑/↓ navigate   Space toggle   a select all/none   o deselect older   r rename   Enter confirm   q quit",
         )
         .style(Style::default().fg(DIM)),
         chunks[2],
