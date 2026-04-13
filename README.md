@@ -50,14 +50,17 @@ Launches the full-screen TUI if no action flags are given.
 **TUI flow:**
 
 ```
-Device select  →  Scanning  →  Photo list  →  Destination  →  Import
+Device select  →  Scanning  →  Folder select  →  Photo scan  →  Photo list  →  Destination  →  Import
 ```
+
+After the initial device scan, you choose which DCIM roll folders to include (default: all selected). This lets you skip old folders entirely and keep the photo-metadata scan fast.
 
 | Key | Action |
 |-----|--------|
 | `↑` / `↓` or `j` / `k` | Navigate |
-| `Space` | Toggle photo selected / deselected |
+| `Space` | Toggle selected / deselected |
 | `a` | Select all / deselect all |
+| `d` | Deselect all folders older than the newest selected one |
 | `r` | Toggle rename mode |
 | `Enter` | Confirm / advance |
 | `Esc` | Go back |
@@ -105,15 +108,16 @@ Options:
       --dry-run         Simulate import, write nothing
       --list-devices    List all connected WPD devices and exit
       --device <INDEX>  Select device by index
+      --debug-tree      Dump the raw WPD object tree (for diagnostics)
   -h, --help            Print help
   -V, --version         Print version
 ```
 
 ## How it works
 
-iPhones present their photo library through the **Windows Portable Devices (WPD)** COM API over MTP/USB. The DCIM folder contains numbered sub-folders (`100APPLE`, `101APPLE`, …) where higher numbers hold newer photos.
+iPhones present their photo library through the **Windows Portable Devices (WPD)** COM API over MTP/USB. The DCIM folder contains numbered sub-folders (`100APPLE`, `101APPLE`, … or `201401_a`, `202312_b`, … on newer iOS versions) where higher names correspond to newer photos.
 
-`iphone-import` sorts these folders in descending order and reads files newest-first within each folder, stopping as soon as the requested count or date cutoff is reached. Windows' own importer does the opposite — it enumerates everything before displaying anything.
+`iphone-import` locates the DCIM root with a breadth-first search that handles classic and newer iOS folder layouts automatically. It then sorts the roll folders in descending order and reads files newest-first within each folder, stopping as soon as the requested count or date cutoff is reached. Windows' own importer does the opposite — it enumerates everything before displaying anything.
 
 ## License
 
