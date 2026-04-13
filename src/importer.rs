@@ -191,11 +191,24 @@ fn dump_node(content: &wpd::IPortableDeviceContent, id: &str, depth: usize) {
 /// Enumerate DCIM subfolders in reverse-alphabetical order (101APPLE > 100APPLE),
 /// collect photo/video items newest-first, stop when `limit` is reached or all
 /// items before `since` are exhausted.
+///
+/// `progress_cb` is called after each folder is processed with
+/// `(folders_done, folders_total, photos_found_so_far)`.
 pub fn collect_photos(
     content: &wpd::IPortableDeviceContent,
     dcim_id: &str,
     limit: usize,
     since: Option<&NaiveDate>,
+) -> Result<Vec<PhotoItem>> {
+    collect_photos_with_progress(content, dcim_id, limit, since, &mut |_, _, _| {})
+}
+
+pub fn collect_photos_with_progress(
+    content: &wpd::IPortableDeviceContent,
+    dcim_id: &str,
+    limit: usize,
+    since: Option<&NaiveDate>,
+    progress_cb: &mut dyn FnMut(usize, usize, usize),
 ) -> Result<Vec<PhotoItem>> {
     let mut folders = wpd::list_children(content, dcim_id)?;
 
@@ -219,8 +232,9 @@ pub fn collect_photos(
     named_folders.sort_by(|a, b| b.0.cmp(&a.0)); // descending by name
 
     let mut results: Vec<PhotoItem> = Vec::new();
+    let total_folders = named_folders.len();
 
-    'outer: for (_folder_name, folder_id) in &named_folders {
+    'outer: for (folder_idx, (_folder_name, folder_id)) in named_folders.iter().enumerate() {
         let mut file_items: Vec<PhotoItem> = Vec::new();
 
         let children = wpd::list_children(content, folder_id).unwrap_or_default();
@@ -272,6 +286,8 @@ pub fn collect_photos(
                 break 'outer;
             }
         }
+
+        progress_cb(folder_idx + 1, total_folders, results.len());
     }
 
     Ok(results)

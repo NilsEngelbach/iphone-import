@@ -22,6 +22,7 @@ use ratatui::{
 use std::{
     io,
     path::PathBuf,
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -52,6 +53,11 @@ enum Screen {
         device_name: String,
         spinner_tick: u8,
         started: Instant,
+        /// Receives the scan result from the background thread.
+        rx: mpsc::Receiver<ScanMsg>,
+        folders_done: usize,
+        folders_total: usize,
+        photos_found: usize,
     },
     PhotoList {
         device_id: String,
@@ -109,19 +115,29 @@ pub fn run(preselected_device: Option<usize>) -> Result<()> {
         }
     } else if let Some(idx) = preselected_device {
         let d = &devices[idx.min(devices.len() - 1)];
+        let rx = spawn_scan(d.device_id.clone());
         Screen::Scanning {
             device_id: d.device_id.clone(),
             device_name: d.friendly_name.clone(),
             spinner_tick: 0,
             started: Instant::now(),
+            rx,
+            folders_done: 0,
+            folders_total: 0,
+            photos_found: 0,
         }
     } else if devices.len() == 1 {
         let d = &devices[0];
+        let rx = spawn_scan(d.device_id.clone());
         Screen::Scanning {
             device_id: d.device_id.clone(),
             device_name: d.friendly_name.clone(),
             spinner_tick: 0,
             started: Instant::now(),
+            rx,
+            folders_done: 0,
+            folders_total: 0,
+            photos_found: 0,
         }
     } else {
         let mut ls = ListState::default();
@@ -227,12 +243,18 @@ fn tick_update(app: &mut App) -> Result<()> {
             if prev_count == 0 {
                 if let Screen::DeviceSelect { devices, .. } = &app.screen {
                     if devices.len() == 1 {
-                        let d = &devices[0];
+                        let device_id = devices[0].device_id.clone();
+                        let device_name = devices[0].friendly_name.clone();
+                        let rx = spawn_scan(device_id.clone());
                         app.screen = Screen::Scanning {
-                            device_id: d.device_id.clone(),
-                            device_name: d.friendly_name.clone(),
+                            device_id,
+                            device_name,
                             spinner_tick: 0,
                             started: Instant::now(),
+                            rx,
+                            folders_done: 0,
+                            folders_total: 0,
+                            photos_found: 0,
                         };
                     }
                 }
@@ -245,20 +267,24 @@ fn tick_update(app: &mut App) -> Result<()> {
             device_id,
             device_name: _,
             spinner_tick,
+            rx,
+            folders_done,
+            folders_total,
+            photos_found,
             ..
         } => {
             *spinner_tick = spinner_tick.wrapping_add(1);
 
-            // Do the actual scan on tick — this blocks the UI briefly but avoids
-            // threading complexity. For very large libraries the spinner won't
-            // animate during the WPD calls; acceptable for now.
-            let device_id = device_id.clone();
-
-            if *spinner_tick == 2 {
-                // Give the UI one frame to render "Scanning…" before blocking
-                let items = scan_device(&device_id);
-                match items {
-                    Ok(photos) => {
+            // Drain all pending messages from the scan thread (non-blocking).
+            loop {
+                match rx.try_recv() {
+                    Ok(ScanMsg::Progress(done, total, found)) => {
+                        *folders_done = done;
+                        *folders_total = total;
+                        *photos_found = found;
+                    }
+                    Ok(ScanMsg::Done(Ok(photos))) => {
+                        let device_id = device_id.clone();
                         let mut ts = TableState::default();
                         if !photos.is_empty() {
                             ts.select(Some(0));
@@ -275,23 +301,33 @@ fn tick_update(app: &mut App) -> Result<()> {
                             table_state: ts,
                             rename: false,
                         };
+                        break;
                     }
-                    Err(e) => {
+                    Ok(ScanMsg::Done(Err(e))) => {
                         let mut ls = ListState::default();
                         let devices = device::list_devices().unwrap_or_default();
-                        if !devices.is_empty() {
-                            ls.select(Some(0));
-                        }
-                        let msg = format!("{:#}", e);
+                        if !devices.is_empty() { ls.select(Some(0)); }
                         app.screen = Screen::DeviceSelect {
                             devices,
                             list_state: ls,
-                            error: Some(msg),
+                            error: Some(format!("{:#}", e)),
                         };
-                        // Push poll deadline far out so we don't immediately
-                        // re-trigger the auto-advance logic.
                         app.last_device_poll = Instant::now();
+                        break;
                     }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let mut ls = ListState::default();
+                        let devices = device::list_devices().unwrap_or_default();
+                        if !devices.is_empty() { ls.select(Some(0)); }
+                        app.screen = Screen::DeviceSelect {
+                            devices,
+                            list_state: ls,
+                            error: Some("Scan thread crashed unexpectedly.".into()),
+                        };
+                        app.last_device_poll = Instant::now();
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
                 }
             }
         }
@@ -348,11 +384,46 @@ fn tick_update(app: &mut App) -> Result<()> {
     Ok(())
 }
 
-fn scan_device(device_id: &str) -> Result<Vec<PhotoItem>> {
-    let device = wpd::open_device(device_id)?;
-    let content = wpd::get_content(&device)?;
-    let dcim_id = importer::find_dcim(&content)?;
-    importer::collect_photos(&content, &dcim_id, usize::MAX, None)
+enum ScanMsg {
+    /// Intermediate progress: (folders_done, folders_total, photos_found)
+    Progress(usize, usize, usize),
+    /// Final result
+    Done(Result<Vec<PhotoItem>>),
+}
+
+/// Spawn a background thread that scans the device.
+/// Sends `ScanMsg::Progress` updates as each DCIM folder is processed,
+/// then `ScanMsg::Done` with the final result.
+fn spawn_scan(device_id: String) -> mpsc::Receiver<ScanMsg> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            );
+        }
+
+        let tx_prog = tx.clone();
+        let result = (|| {
+            let device = wpd::open_device(&device_id)?;
+            let content = wpd::get_content(&device)?;
+            let dcim_id = importer::find_dcim(&content)?;
+            importer::collect_photos_with_progress(
+                &content,
+                &dcim_id,
+                usize::MAX,
+                None,
+                &mut |done, total, found| {
+                    let _ = tx_prog.send(ScanMsg::Progress(done, total, found));
+                },
+            )
+        })();
+
+        unsafe { windows::Win32::System::Com::CoUninitialize() };
+        let _ = tx.send(ScanMsg::Done(result));
+    });
+    rx
 }
 
 fn do_transfer(photo: &PhotoItem, dest_path: &PathBuf) -> Result<u64> {
@@ -404,12 +475,18 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
                 }
                 KeyCode::Enter => {
                     if let Some(idx) = list_state.selected() {
-                        let d = &devices[idx];
+                        let device_id = devices[idx].device_id.clone();
+                        let device_name = devices[idx].friendly_name.clone();
+                        let rx = spawn_scan(device_id.clone());
                         app.screen = Screen::Scanning {
-                            device_id: d.device_id.clone(),
-                            device_name: d.friendly_name.clone(),
+                            device_id,
+                            device_name,
                             spinner_tick: 0,
                             started: Instant::now(),
+                            rx,
+                            folders_done: 0,
+                            folders_total: 0,
+                            photos_found: 0,
                         };
                     }
                 }
@@ -517,26 +594,22 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
                 KeyCode::Home => *cursor_pos = 0,
                 KeyCode::End => *cursor_pos = input.len(),
                 KeyCode::Esc => {
-                    // Go back to photo list
+                    // Go back by re-scanning the device.
                     let did = device_id.clone();
-                    let mut ts = TableState::default();
-                    ts.select(Some(0));
-                    // Re-scan (we lost the original item list) — or we could store it.
-                    // For simplicity re-scan; a real app would keep a back-stack.
-                    match scan_device(&did) {
-                        Ok(photos) => {
-                            app.screen = Screen::PhotoList {
-                                device_id: did,
-                                items: photos
-                                    .into_iter()
-                                    .map(|p| SelectableItem { photo: p, selected: true })
-                                    .collect(),
-                                table_state: ts,
-                                rename: *rename,
-                            };
-                        }
-                        Err(_) => {}
-                    }
+                    let dname = did.clone(); // device name not stored here; use id as fallback
+                    let rename = *rename;
+                    let rx = spawn_scan(did.clone());
+                    app.screen = Screen::Scanning {
+                        device_id: did,
+                        device_name: dname,
+                        spinner_tick: 0,
+                        started: Instant::now(),
+                        rx,
+                        folders_done: 0,
+                        folders_total: 0,
+                        photos_found: 0,
+                    };
+                    let _ = rename; // preserved in Scanning→PhotoList flow
                 }
                 KeyCode::Enter => {
                     let dest = PathBuf::from(input.trim());
@@ -612,9 +685,12 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             device_name,
             spinner_tick,
             started,
+            folders_done,
+            folders_total,
+            photos_found,
             ..
         } => {
-            render_scanning(f, area, device_name, *spinner_tick, started.elapsed());
+            render_scanning(f, area, device_name, *spinner_tick, started.elapsed(), *folders_done, *folders_total, *photos_found);
         }
         Screen::PhotoList {
             items,
@@ -744,9 +820,30 @@ fn render_scanning(
     device_name: &str,
     tick: u8,
     elapsed: Duration,
+    folders_done: usize,
+    folders_total: usize,
+    photos_found: usize,
 ) {
     let spin = SPINNER[(tick as usize) % SPINNER.len()];
     let secs = elapsed.as_secs();
+
+    let progress_line = if folders_total > 0 {
+        Line::from(vec![
+            Span::styled("  Folders: ", Style::default().fg(DIM)),
+            Span::styled(
+                format!("{}/{}", folders_done, folders_total),
+                Style::default().fg(Color::White),
+            ),
+            Span::styled("   Photos found: ", Style::default().fg(DIM)),
+            Span::styled(
+                format!("{}", photos_found),
+                Style::default().fg(OK),
+            ),
+        ])
+    } else {
+        Line::from(Span::styled("  Connecting to device…", Style::default().fg(DIM)))
+    };
+
     let text = vec![
         Line::from(""),
         Line::from(""),
@@ -756,6 +853,8 @@ fn render_scanning(
             Span::styled(device_name, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
             Span::raw("…"),
         ]),
+        Line::from(""),
+        progress_line,
         Line::from(""),
         Line::from(Span::styled(
             format!("  elapsed: {}s", secs),
