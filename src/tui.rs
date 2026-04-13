@@ -45,6 +45,7 @@ enum Screen {
     DeviceSelect {
         devices: Vec<DeviceInfo>,
         list_state: ListState,
+        error: Option<String>,
     },
     Scanning {
         device_id: String,
@@ -101,10 +102,10 @@ pub fn run(preselected_device: Option<usize>) -> Result<()> {
 
     let devices = device::list_devices()?;
     let initial_screen = if devices.is_empty() {
-        // Show an error on the device-select screen with empty list
         Screen::DeviceSelect {
             devices: vec![],
             list_state: ListState::default(),
+            error: None,
         }
     } else if let Some(idx) = preselected_device {
         let d = &devices[idx.min(devices.len() - 1)];
@@ -128,6 +129,7 @@ pub fn run(preselected_device: Option<usize>) -> Result<()> {
         Screen::DeviceSelect {
             devices,
             list_state: ls,
+            error: None,
         }
     };
 
@@ -207,7 +209,7 @@ fn tick_update(app: &mut App) -> Result<()> {
                 0
             };
 
-            if let Screen::DeviceSelect { devices, list_state } = &mut app.screen {
+            if let Screen::DeviceSelect { devices, list_state, error } = &mut app.screen {
                 // Preserve the selected index if it still makes sense.
                 let prev_sel = list_state.selected().unwrap_or(0);
                 *devices = fresh;
@@ -215,6 +217,8 @@ fn tick_update(app: &mut App) -> Result<()> {
                     list_state.select(None);
                 } else {
                     list_state.select(Some(prev_sel.min(devices.len() - 1)));
+                    // Clear any scan error once a device is visible again.
+                    *error = None;
                 }
             }
 
@@ -273,19 +277,20 @@ fn tick_update(app: &mut App) -> Result<()> {
                         };
                     }
                     Err(e) => {
-                        // Transition back to device select showing the error
                         let mut ls = ListState::default();
-                        ls.select(Some(0));
                         let devices = device::list_devices().unwrap_or_default();
-                        // Show the error as a fake empty list — we repurpose the
-                        // screen; the render fn will detect empty and show the msg.
+                        if !devices.is_empty() {
+                            ls.select(Some(0));
+                        }
+                        let msg = format!("{:#}", e);
                         app.screen = Screen::DeviceSelect {
                             devices,
                             list_state: ls,
+                            error: Some(msg),
                         };
-                        // Re-surface error to user via a simple stderr line
-                        // (TUI is still running so we can't println cleanly)
-                        let _ = e;
+                        // Push poll deadline far out so we don't immediately
+                        // re-trigger the auto-advance logic.
+                        app.last_device_poll = Instant::now();
                     }
                 }
             }
@@ -383,7 +388,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
 
     match &mut app.screen {
         // ── Device select ────────────────────────────────────────────────────
-        Screen::DeviceSelect { devices, list_state } => {
+        Screen::DeviceSelect { devices, list_state, .. } => {
             let len = devices.len();
             if len == 0 {
                 return Ok(());
@@ -600,8 +605,8 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
     );
 
     match &mut app.screen {
-        Screen::DeviceSelect { devices, list_state } => {
-            render_device_select(f, area, devices, list_state);
+        Screen::DeviceSelect { devices, list_state, error } => {
+            render_device_select(f, area, devices, list_state, error.as_deref());
         }
         Screen::Scanning {
             device_name,
@@ -651,10 +656,17 @@ fn render_device_select(
     area: ratatui::layout::Rect,
     devices: &[DeviceInfo],
     list_state: &mut ListState,
+    error: Option<&str>,
 ) {
+    let error_height = if error.is_some() { 3u16 } else { 0 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(0), Constraint::Length(2)])
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(error_height),
+            Constraint::Min(0),
+            Constraint::Length(2),
+        ])
         .split(area);
 
     // Title
@@ -666,15 +678,25 @@ fn render_device_select(
         chunks[0],
     );
 
+    // Error banner
+    if let Some(err) = error {
+        f.render_widget(
+            Paragraph::new(format!(" ⚠  {}", err))
+                .style(Style::default().fg(ERR))
+                .block(Block::default().borders(Borders::BOTTOM).border_style(Style::default().fg(ERR))),
+            chunks[1],
+        );
+    }
+
     if devices.is_empty() {
         f.render_widget(
             Paragraph::new(
                 "\nNo devices found — waiting for a device to be connected…\n\nMake sure your iPhone is connected via USB,\nunlocked, and you have tapped 'Trust' on the device.",
             )
-            .style(Style::default().fg(ERR))
+            .style(Style::default().fg(DIM))
             .alignment(Alignment::Center)
             .wrap(Wrap { trim: false }),
-            chunks[1],
+            chunks[2],
         );
     } else {
         let items: Vec<ListItem> = devices
@@ -701,14 +723,14 @@ fn render_device_select(
             )
             .highlight_symbol("▶ ");
 
-        f.render_stateful_widget(list, chunks[1], list_state);
+        f.render_stateful_widget(list, chunks[2], list_state);
     }
 
     // Help bar
     f.render_widget(
         Paragraph::new("  ↑/↓ navigate   Enter select   q quit")
             .style(Style::default().fg(DIM)),
-        chunks[2],
+        chunks[3],
     );
 }
 
