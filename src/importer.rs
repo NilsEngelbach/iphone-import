@@ -113,39 +113,77 @@ pub fn run_import(device_id: &str, args: ImportArgs) -> Result<()> {
 // ── DCIM discovery ────────────────────────────────────────────────────────────
 
 /// Walk the device object tree to find the DCIM folder.
-/// iPhone structure: DEVICE -> Internal Storage -> DCIM
+///
+/// The iPhone object tree looks like:
+///   DEVICE
+///     └─ <storage functional object>   (content type varies — do NOT gate on it)
+///           └─ DCIM
+///                └─ 100APPLE / 101APPLE / …
+///
+/// We do a breadth-first search up to a reasonable depth rather than
+/// assuming a fixed two-level structure.
 pub fn find_dcim(content: &wpd::IPortableDeviceContent) -> Result<String> {
-    // Start from the device root (WPD_DEVICE_OBJECT_ID = "DEVICE")
-    let root_children = wpd::list_children(content, "DEVICE")?;
+    find_dcim_bfs(content, "DEVICE", 4)
+        .ok_or_else(|| anyhow::anyhow!(
+            "Could not find DCIM folder on device. \
+             Make sure the iPhone is unlocked and you tapped 'Trust This Computer'."
+        ))
+}
 
-    for child_id in &root_children {
-        let props = wpd::read_properties(content, child_id)
-            .unwrap_or_default();
-        // Look for storage objects
-        if let Some(ct) = &props.content_type {
-            if wpd::is_folder(ct) {
-                // Recurse one level to find DCIM
-                let sub_children = wpd::list_children(content, child_id)
-                    .unwrap_or_default();
-                for sub_id in &sub_children {
-                    let sub_props = wpd::read_properties(content, sub_id)
-                        .unwrap_or_default();
-                    let name = sub_props
-                        .name
-                        .as_deref()
-                        .or(sub_props.original_filename.as_deref())
-                        .unwrap_or("");
-                    if name.eq_ignore_ascii_case("DCIM") {
-                        return Ok(sub_id.clone());
-                    }
-                }
+fn find_dcim_bfs(
+    content: &wpd::IPortableDeviceContent,
+    root: &str,
+    max_depth: usize,
+) -> Option<String> {
+    // BFS queue: (object_id, depth)
+    let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
+    queue.push_back((root.to_string(), 0));
+
+    while let Some((id, depth)) = queue.pop_front() {
+        if depth > max_depth {
+            continue;
+        }
+        let children = wpd::list_children(content, &id).unwrap_or_default();
+        for child_id in children {
+            let props = wpd::read_properties(content, &child_id).unwrap_or_default();
+            let name = props.name.as_deref()
+                .or(props.original_filename.as_deref())
+                .unwrap_or("")
+                .to_string();
+            if name.eq_ignore_ascii_case("DCIM") {
+                return Some(child_id);
             }
+            queue.push_back((child_id, depth + 1));
         }
     }
+    None
+}
 
-    Err(anyhow::anyhow!(
-        "Could not find DCIM folder on device. Make sure the iPhone is unlocked."
-    ))
+/// Dump the raw WPD object tree to stdout — useful for diagnosing device structure.
+pub fn dump_tree(content: &wpd::IPortableDeviceContent) {
+    dump_node(content, "DEVICE", 0);
+}
+
+fn dump_node(content: &wpd::IPortableDeviceContent, id: &str, depth: usize) {
+    let indent = "  ".repeat(depth);
+    let props = wpd::read_properties(content, id).unwrap_or_default();
+    let name = props.name.as_deref()
+        .or(props.original_filename.as_deref())
+        .unwrap_or("(no name)");
+    let ct = props.content_type
+        .map(|g| format!("{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+            g.data1, g.data2, g.data3,
+            g.data4[0], g.data4[1], g.data4[2], g.data4[3],
+            g.data4[4], g.data4[5], g.data4[6], g.data4[7]))
+        .unwrap_or_else(|| "(unknown type)".to_string());
+    println!("{}{} [{}]  id={}", indent, name, ct, id);
+
+    if depth < 3 {
+        let children = wpd::list_children(content, id).unwrap_or_default();
+        for child in children {
+            dump_node(content, &child, depth + 1);
+        }
+    }
 }
 
 // ── Photo collection ──────────────────────────────────────────────────────────

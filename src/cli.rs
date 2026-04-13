@@ -41,4 +41,8 @@ pub struct Args {
     /// Select device by index (from --list-devices output)
     #[arg(long, value_name = "INDEX")]
     pub device: Option<usize>,
+
+    /// Dump the raw WPD object tree of the device (for diagnostics)
+    #[arg(long)]
+    pub debug_tree: bool,
 }

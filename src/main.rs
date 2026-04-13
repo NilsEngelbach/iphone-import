@@ -31,12 +31,13 @@ fn main() -> Result<()> {
 
 fn run(args: Args) -> Result<()> {
     // If no action flags are given, launch the interactive TUI.
-    // Action flags: --count, --since, --list, --dry-run, --list-devices
+    // Action flags: --count, --since, --list, --dry-run, --list-devices, --debug-tree
     let use_cli = args.count.is_some()
         || args.since.is_some()
         || args.list
         || args.dry_run
-        || args.list_devices;
+        || args.list_devices
+        || args.debug_tree;
 
     if !use_cli {
         return tui::run(args.device);
@@ -76,6 +77,13 @@ fn run(args: Args) -> Result<()> {
     };
 
     println!("Using device: {}", device_info.friendly_name);
+
+    if args.debug_tree {
+        let device = wpd::open_device(&device_info.device_id)?;
+        let content = wpd::get_content(&device)?;
+        importer::dump_tree(&content);
+        return Ok(());
+    }
 
     let import_args = importer::ImportArgs {
         dest: args.dest,

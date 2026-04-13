@@ -267,24 +267,6 @@ pub fn is_image_or_video(guid: &GUID) -> bool {
     *guid == IMAGE || *guid == VIDEO
 }
 
-pub fn is_folder(guid: &GUID) -> bool {
-    // WPD_CONTENT_TYPE_FOLDER
-    const FOLDER: GUID = GUID::from_values(
-        0x27E2E392,
-        0xA111,
-        0x48E0,
-        [0xAB, 0x0C, 0xE1, 0x77, 0x05, 0xA0, 0x5F, 0x85],
-    );
-    // WPD_CONTENT_TYPE_STORAGE
-    const STORAGE: GUID = GUID::from_values(
-        0x23F05BBC,
-        0x15DE,
-        0x4C2A,
-        [0xA5, 0x5B, 0xA9, 0xAF, 0x5C, 0xE4, 0x12, 0xEF],
-    );
-    *guid == FOLDER || *guid == STORAGE
-}
-
 // ── File transfer ─────────────────────────────────────────────────────────────
 
 // WPD_RESOURCE_DEFAULT {E81E79BE-34F0-41BF-B53F-F1A06AE87842}, pid 0
