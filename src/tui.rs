@@ -87,6 +87,7 @@ struct SelectableItem {
 pub struct App {
     screen: Screen,
     should_quit: bool,
+    last_device_poll: Instant,
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -133,20 +134,37 @@ pub fn run(preselected_device: Option<usize>) -> Result<()> {
     let mut app = App {
         screen: initial_screen,
         should_quit: false,
+        last_device_poll: Instant::now(),
     };
 
-    let tick = Duration::from_millis(80);
+    // Draw at ~15 fps (66 ms). The spinner uses the same interval.
+    let tick = Duration::from_millis(66);
     let mut last_tick = Instant::now();
 
-    loop {
-        terminal.draw(|f| ui(f, &mut app))?;
+    // Initial draw
+    terminal.draw(|f| ui(f, &mut app))?;
 
-        // Non-blocking event poll
+    loop {
+        // Block until either an event arrives or the tick deadline expires.
         let timeout = tick.saturating_sub(last_tick.elapsed());
+        let mut needs_redraw = false;
+
         if event::poll(timeout)? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
-                    handle_key(&mut app, key.code, key.modifiers)?;
+            // Drain all pending events so fast key-repeats don't pile up.
+            loop {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        handle_key(&mut app, key.code, key.modifiers)?;
+                        needs_redraw = true;
+                    }
+                    Event::Resize(_, _) => {
+                        needs_redraw = true;
+                    }
+                    _ => {}
+                }
+                // Stop draining once there's nothing left.
+                if !event::poll(Duration::ZERO)? {
+                    break;
                 }
             }
         }
@@ -154,10 +172,15 @@ pub fn run(preselected_device: Option<usize>) -> Result<()> {
         if last_tick.elapsed() >= tick {
             tick_update(&mut app)?;
             last_tick = Instant::now();
+            needs_redraw = true;
         }
 
         if app.should_quit {
             break;
+        }
+
+        if needs_redraw {
+            terminal.draw(|f| ui(f, &mut app))?;
         }
     }
 
@@ -168,7 +191,51 @@ pub fn run(preselected_device: Option<usize>) -> Result<()> {
 
 // ── Tick update (background work) ────────────────────────────────────────────
 
+const DEVICE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
 fn tick_update(app: &mut App) -> Result<()> {
+    // Re-poll devices every 2 s while on the device-select screen so the user
+    // can plug in the iPhone after launching the TUI.
+    if matches!(&app.screen, Screen::DeviceSelect { .. })
+        && app.last_device_poll.elapsed() >= DEVICE_POLL_INTERVAL
+    {
+        app.last_device_poll = Instant::now();
+        if let Ok(fresh) = device::list_devices() {
+            let prev_count = if let Screen::DeviceSelect { devices, .. } = &app.screen {
+                devices.len()
+            } else {
+                0
+            };
+
+            if let Screen::DeviceSelect { devices, list_state } = &mut app.screen {
+                // Preserve the selected index if it still makes sense.
+                let prev_sel = list_state.selected().unwrap_or(0);
+                *devices = fresh;
+                if devices.is_empty() {
+                    list_state.select(None);
+                } else {
+                    list_state.select(Some(prev_sel.min(devices.len() - 1)));
+                }
+            }
+
+            // Auto-advance only when the list transitions from empty → exactly 1 device.
+            // If there were already devices shown, let the user make the choice.
+            if prev_count == 0 {
+                if let Screen::DeviceSelect { devices, .. } = &app.screen {
+                    if devices.len() == 1 {
+                        let d = &devices[0];
+                        app.screen = Screen::Scanning {
+                            device_id: d.device_id.clone(),
+                            device_name: d.friendly_name.clone(),
+                            spinner_tick: 0,
+                            started: Instant::now(),
+                        };
+                    }
+                }
+            }
+        }
+    }
+
     match &mut app.screen {
         Screen::Scanning {
             device_id,
@@ -602,7 +669,7 @@ fn render_device_select(
     if devices.is_empty() {
         f.render_widget(
             Paragraph::new(
-                "\nNo devices found.\n\nMake sure your iPhone is connected via USB,\nunlocked, and you have tapped 'Trust' on the device.",
+                "\nNo devices found — waiting for a device to be connected…\n\nMake sure your iPhone is connected via USB,\nunlocked, and you have tapped 'Trust' on the device.",
             )
             .style(Style::default().fg(ERR))
             .alignment(Alignment::Center)
