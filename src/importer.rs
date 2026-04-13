@@ -123,7 +123,9 @@ pub fn run_import(device_id: &str, args: ImportArgs) -> Result<()> {
 /// We do a breadth-first search up to a reasonable depth rather than
 /// assuming a fixed two-level structure.
 pub fn find_dcim(content: &wpd::IPortableDeviceContent) -> Result<String> {
-    find_dcim_bfs(content, "DEVICE", 4)
+    // Get a shared properties handle — much cheaper than creating one per object.
+    let properties = wpd::get_properties(content)?;
+    find_dcim_bfs(content, &properties, "DEVICE", 4)
         .ok_or_else(|| anyhow::anyhow!(
             "Could not find DCIM folder on device. \
              Make sure the iPhone is unlocked and you tapped 'Trust This Computer'."
@@ -132,10 +134,10 @@ pub fn find_dcim(content: &wpd::IPortableDeviceContent) -> Result<String> {
 
 fn find_dcim_bfs(
     content: &wpd::IPortableDeviceContent,
+    properties: &wpd::IPortableDeviceProperties,
     root: &str,
     max_depth: usize,
 ) -> Option<String> {
-    // BFS queue: (object_id, depth)
     let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
     queue.push_back((root.to_string(), 0));
 
@@ -145,11 +147,8 @@ fn find_dcim_bfs(
         }
         let children = wpd::list_children(content, &id).unwrap_or_default();
         for child_id in children {
-            let props = wpd::read_properties(content, &child_id).unwrap_or_default();
-            let name = props.name.as_deref()
-                .or(props.original_filename.as_deref())
-                .unwrap_or("")
-                .to_string();
+            let name = wpd::read_name(properties, &child_id)
+                .unwrap_or_default();
             if name.eq_ignore_ascii_case("DCIM") {
                 return Some(child_id);
             }

@@ -173,6 +173,43 @@ const WPD_OBJECT_DATE_CREATED: PROPERTYKEY = PROPERTYKEY { fmtid: WPD_OBJECT_FMT
 const WPD_OBJECT_DATE_MODIFIED: PROPERTYKEY = PROPERTYKEY { fmtid: WPD_OBJECT_FMTID, pid: 19 };
 const WPD_OBJECT_CONTENT_TYPE: PROPERTYKEY = PROPERTYKEY { fmtid: WPD_OBJECT_FMTID, pid: 7 };
 
+/// Cheap helper — fetches only the name/original-filename properties.
+/// Use this during tree walks where full properties aren't needed.
+pub fn read_name(
+    properties: &IPortableDeviceProperties,
+    object_id: &str,
+) -> Option<String> {
+    unsafe {
+        let keys: IPortableDeviceKeyCollection =
+            CoCreateInstance(&PortableDeviceKeyCollection, None, CLSCTX_INPROC_SERVER)
+                .ok()?;
+        keys.Add(&WPD_OBJECT_NAME).ok()?;
+        keys.Add(&WPD_OBJECT_ORIGINAL_FILE_NAME).ok()?;
+
+        let wide = to_wide(object_id);
+        let id_pcwstr = PCWSTR(wide.as_ptr());
+        let values = properties.GetValues(id_pcwstr, &keys).ok()?;
+
+        if let Ok(s) = values.GetStringValue(&WPD_OBJECT_NAME) {
+            let n = s.to_string().unwrap_or_default();
+            if !n.is_empty() { return Some(n); }
+        }
+        if let Ok(s) = values.GetStringValue(&WPD_OBJECT_ORIGINAL_FILE_NAME) {
+            let n = s.to_string().unwrap_or_default();
+            if !n.is_empty() { return Some(n); }
+        }
+        None
+    }
+}
+
+pub use windows::Win32::Devices::PortableDevices::IPortableDeviceProperties;
+
+pub fn get_properties(content: &IPortableDeviceContent) -> Result<IPortableDeviceProperties> {
+    unsafe {
+        content.Properties().context("IPortableDeviceContent::Properties failed")
+    }
+}
+
 pub fn read_properties(
     content: &IPortableDeviceContent,
     object_id: &str,

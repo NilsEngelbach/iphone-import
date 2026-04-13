@@ -55,6 +55,7 @@ enum Screen {
         started: Instant,
         /// Receives the scan result from the background thread.
         rx: mpsc::Receiver<ScanMsg>,
+        status: String,
         folders_done: usize,
         folders_total: usize,
         photos_found: usize,
@@ -122,6 +123,7 @@ pub fn run(preselected_device: Option<usize>) -> Result<()> {
             spinner_tick: 0,
             started: Instant::now(),
             rx,
+            status: String::new(),
             folders_done: 0,
             folders_total: 0,
             photos_found: 0,
@@ -135,6 +137,7 @@ pub fn run(preselected_device: Option<usize>) -> Result<()> {
             spinner_tick: 0,
             started: Instant::now(),
             rx,
+            status: String::new(),
             folders_done: 0,
             folders_total: 0,
             photos_found: 0,
@@ -252,6 +255,7 @@ fn tick_update(app: &mut App) -> Result<()> {
                             spinner_tick: 0,
                             started: Instant::now(),
                             rx,
+                            status: String::new(),
                             folders_done: 0,
                             folders_total: 0,
                             photos_found: 0,
@@ -268,6 +272,7 @@ fn tick_update(app: &mut App) -> Result<()> {
             device_name: _,
             spinner_tick,
             rx,
+            status,
             folders_done,
             folders_total,
             photos_found,
@@ -278,6 +283,9 @@ fn tick_update(app: &mut App) -> Result<()> {
             // Drain all pending messages from the scan thread (non-blocking).
             loop {
                 match rx.try_recv() {
+                    Ok(ScanMsg::Status(s)) => {
+                        *status = s;
+                    }
                     Ok(ScanMsg::Progress(done, total, found)) => {
                         *folders_done = done;
                         *folders_total = total;
@@ -385,6 +393,8 @@ fn tick_update(app: &mut App) -> Result<()> {
 }
 
 enum ScanMsg {
+    /// Short status string shown while no folder progress is available yet.
+    Status(String),
     /// Intermediate progress: (folders_done, folders_total, photos_found)
     Progress(usize, usize, usize),
     /// Final result
@@ -406,9 +416,12 @@ fn spawn_scan(device_id: String) -> mpsc::Receiver<ScanMsg> {
 
         let tx_prog = tx.clone();
         let result = (|| {
+            let _ = tx_prog.send(ScanMsg::Status("Opening device…".into()));
             let device = wpd::open_device(&device_id)?;
+            let _ = tx_prog.send(ScanMsg::Status("Finding DCIM folder…".into()));
             let content = wpd::get_content(&device)?;
             let dcim_id = importer::find_dcim(&content)?;
+            let _ = tx_prog.send(ScanMsg::Status("Reading photo list…".into()));
             importer::collect_photos_with_progress(
                 &content,
                 &dcim_id,
@@ -484,6 +497,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
                             spinner_tick: 0,
                             started: Instant::now(),
                             rx,
+                            status: String::new(),
                             folders_done: 0,
                             folders_total: 0,
                             photos_found: 0,
@@ -605,6 +619,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
                         spinner_tick: 0,
                         started: Instant::now(),
                         rx,
+                        status: String::new(),
                         folders_done: 0,
                         folders_total: 0,
                         photos_found: 0,
@@ -685,12 +700,13 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             device_name,
             spinner_tick,
             started,
+            status,
             folders_done,
             folders_total,
             photos_found,
             ..
         } => {
-            render_scanning(f, area, device_name, *spinner_tick, started.elapsed(), *folders_done, *folders_total, *photos_found);
+            render_scanning(f, area, device_name, *spinner_tick, started.elapsed(), status, *folders_done, *folders_total, *photos_found);
         }
         Screen::PhotoList {
             items,
@@ -820,6 +836,7 @@ fn render_scanning(
     device_name: &str,
     tick: u8,
     elapsed: Duration,
+    status: &str,
     folders_done: usize,
     folders_total: usize,
     photos_found: usize,
@@ -841,7 +858,8 @@ fn render_scanning(
             ),
         ])
     } else {
-        Line::from(Span::styled("  Connecting to device…", Style::default().fg(DIM)))
+        let label = if status.is_empty() { "Starting…" } else { status };
+        Line::from(Span::styled(format!("  {}", label), Style::default().fg(DIM)))
     };
 
     let text = vec![
