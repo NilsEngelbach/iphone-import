@@ -28,7 +28,7 @@ use std::{
 
 use crate::{
     device::{self, DeviceInfo},
-    importer::{self, FolderItem, PhotoItem, renamed_filename},
+    importer::{self, FolderItem, MediaFilter, MediaKind, PhotoItem, renamed_filename},
     wpd,
 };
 
@@ -83,12 +83,14 @@ enum Screen {
         items: Vec<SelectableItem>,
         table_state: TableState,
         rename: bool,
+        filter: MediaFilter,
     },
     DestInput {
         device_id: String,
         all_items: Vec<SelectableItem>,
         selected_items: Vec<PhotoItem>,
         rename: bool,
+        filter: MediaFilter,
         input: String,
         cursor_pos: usize,
         error: Option<String>,
@@ -372,6 +374,7 @@ fn tick_update(app: &mut App) -> Result<()> {
                                 .collect(),
                             table_state: ts,
                             rename,
+                            filter: MediaFilter::All,
                         };
                         break;
                     }
@@ -509,12 +512,13 @@ fn spawn_photo_scan(device_id: String, folders: Vec<FolderItem>) -> mpsc::Receiv
             let _ = tx2.send(ScanMsg::Status("Opening device…".into()));
             let device = wpd::open_device(&device_id)?;
             let content = wpd::get_content(&device)?;
-            let _ = tx2.send(ScanMsg::Status("Reading photos…".into()));
+            let _ = tx2.send(ScanMsg::Status("Reading items…".into()));
             importer::collect_photos_from_folders(
                 &content,
                 &folders,
                 usize::MAX,
                 None,
+                MediaFilter::All,
                 &mut |done, total, found| {
                     let _ = tx2.send(ScanMsg::Progress(done, total, found));
                 },
@@ -667,8 +671,15 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
             items,
             table_state,
             rename,
+            filter,
         } => {
-            let len = items.len();
+            let visible: Vec<usize> = items
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| filter.allows(it.photo.kind))
+                .map(|(i, _)| i)
+                .collect();
+            let len = visible.len();
             match code {
                 KeyCode::Down | KeyCode::Char('j') => {
                     let i = table_state.selected().unwrap_or(0);
@@ -679,32 +690,48 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
                     table_state.select(Some(i.saturating_sub(1)));
                 }
                 KeyCode::Char(' ') => {
-                    if let Some(i) = table_state.selected() {
-                        items[i].selected = !items[i].selected;
+                    if let Some(&idx) = table_state.selected().and_then(|vi| visible.get(vi)) {
+                        items[idx].selected = !items[idx].selected;
                     }
                 }
                 KeyCode::Char('a') => {
-                    let all = items.iter().all(|i| i.selected);
-                    for item in items.iter_mut() {
-                        item.selected = !all;
+                    let all = visible.iter().all(|&i| items[i].selected);
+                    for &i in &visible {
+                        items[i].selected = !all;
                     }
+                }
+                KeyCode::Char('v') => {
+                    *filter = if *filter == MediaFilter::Videos {
+                        MediaFilter::All
+                    } else {
+                        MediaFilter::Videos
+                    };
+                    clamp_selection(table_state, len);
+                }
+                KeyCode::Char('p') => {
+                    *filter = if *filter == MediaFilter::Photos {
+                        MediaFilter::All
+                    } else {
+                        MediaFilter::Photos
+                    };
+                    clamp_selection(table_state, len);
                 }
                 KeyCode::Char('r') => {
                     *rename = !*rename;
                 }
                 // Deselect everything older than (below) the current row.
-                // Photos are sorted newest-first, so rows > cursor are older.
+                // Items are sorted newest-first, so rows > cursor are older.
                 KeyCode::Char('o') => {
-                    if let Some(i) = table_state.selected() {
-                        for item in items.iter_mut().skip(i + 1) {
-                            item.selected = false;
+                    if let Some(vi) = table_state.selected() {
+                        for &idx in visible.iter().skip(vi + 1) {
+                            items[idx].selected = false;
                         }
                     }
                 }
                 KeyCode::Enter => {
                     let selected: Vec<PhotoItem> = items
                         .iter()
-                        .filter(|i| i.selected)
+                        .filter(|i| i.selected && filter.allows(i.photo.kind))
                         .map(|i| i.photo.clone())
                         .collect();
                     if selected.is_empty() {
@@ -712,6 +739,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
                     }
                     let device_id = device_id.clone();
                     let rename = *rename;
+                    let filter = *filter;
                     let default_dest = dirs_next_dest();
                     // Move all items to DestInput for back-navigation
                     let all_items = std::mem::take(items);
@@ -720,6 +748,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
                         all_items,
                         selected_items: selected,
                         rename,
+                        filter,
                         input: default_dest,
                         cursor_pos: 0,
                         error: None,
@@ -738,6 +767,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
             all_items,
             selected_items,
             rename,
+            filter,
             input,
             cursor_pos,
             error,
@@ -773,6 +803,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
                     // Go back to photo list without re-scanning
                     let device_id = device_id.clone();
                     let rename = *rename;
+                    let filter = *filter;
                     let items = std::mem::take(all_items);
                     let mut ts = TableState::default();
                     if !items.is_empty() { ts.select(Some(0)); }
@@ -781,6 +812,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
                         items,
                         table_state: ts,
                         rename,
+                        filter,
                     };
                     return Ok(());
                 }
@@ -879,9 +911,10 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             items,
             table_state,
             rename,
+            filter,
             ..
         } => {
-            render_photo_list(f, area, items, table_state, *rename);
+            render_photo_list(f, area, items, table_state, *rename, *filter);
         }
         Screen::DestInput {
             selected_items,
@@ -1096,7 +1129,7 @@ fn render_scanning(
                 format!("{}/{}", folders_done, folders_total),
                 Style::default().fg(Color::White),
             ),
-            Span::styled("   Photos found: ", Style::default().fg(DIM)),
+            Span::styled("   Items found: ", Style::default().fg(DIM)),
             Span::styled(
                 format!("{}", photos_found),
                 Style::default().fg(OK),
@@ -1146,26 +1179,49 @@ fn render_photo_list(
     items: &[SelectableItem],
     table_state: &mut TableState,
     rename: bool,
+    filter: MediaFilter,
 ) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(0), Constraint::Length(3)])
         .split(area);
 
+    let visible: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| filter.allows(it.photo.kind))
+        .map(|(i, _)| i)
+        .collect();
+
+    let photo_count = items.iter().filter(|i| i.photo.kind == MediaKind::Image).count();
+    let video_count = items.iter().filter(|i| i.photo.kind == MediaKind::Video).count();
+
     // Header bar with counts
-    let sel_count = items.iter().filter(|i| i.selected).count();
-    let total_size: u64 = items.iter().filter(|i| i.selected).map(|i| i.photo.size).sum();
+    let sel_count = visible.iter().filter(|&&i| items[i].selected).count();
+    let total_size: u64 = visible
+        .iter()
+        .filter(|&&i| items[i].selected)
+        .map(|&i| items[i].photo.size)
+        .sum();
     let rename_label = if rename { "ON" } else { "OFF" };
     f.render_widget(
         Paragraph::new(vec![Line::from(vec![
             Span::styled("  iPhone Import  ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
             Span::styled(
-                format!("  {} / {} selected  ", sel_count, items.len()),
+                format!("  {} / {} selected  ", sel_count, visible.len()),
                 Style::default().fg(Color::White),
+            ),
+            Span::styled(
+                format!("  {} photos  {} videos  ", photo_count, video_count),
+                Style::default().fg(DIM),
             ),
             Span::styled(
                 format!("  {} MB  ", total_size / 1_048_576),
                 Style::default().fg(DIM),
+            ),
+            Span::styled(
+                format!("  filter: {}  ", filter.label()),
+                Style::default().fg(if filter == MediaFilter::All { DIM } else { ACCENT }),
             ),
             Span::styled(
                 format!("  rename: {}  ", rename_label),
@@ -1176,69 +1232,112 @@ fn render_photo_list(
         chunks[0],
     );
 
-    // Table
-    let header = Row::new(vec![
-        Cell::from(" ").style(Style::default().fg(ACCENT)),
-        Cell::from("Filename").style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-        Cell::from("Size").style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-        Cell::from("Date taken").style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-    ])
-    .height(1)
-    .bottom_margin(0);
+    if visible.is_empty() {
+        let msg = match filter {
+            MediaFilter::Videos => "No videos found in the selected folders.",
+            MediaFilter::Photos => "No photos found in the selected folders.",
+            MediaFilter::All => "No items found.",
+        };
+        f.render_widget(
+            Paragraph::new(format!("\n\n  {}", msg))
+                .style(Style::default().fg(DIM))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::default().fg(ACCENT)),
+                ),
+            chunks[1],
+        );
+    } else {
+        // Table
+        let header = Row::new(vec![
+            Cell::from(" ").style(Style::default().fg(ACCENT)),
+            Cell::from("Filename").style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Cell::from("Type").style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Cell::from("Size").style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Cell::from("Date taken").style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        ])
+        .height(1)
+        .bottom_margin(0);
 
-    let rows: Vec<Row> = items
-        .iter()
-        .map(|item| {
-            let check = if item.selected { "☑" } else { "☐" };
-            let check_style = if item.selected {
-                Style::default().fg(OK)
-            } else {
-                Style::default().fg(DIM)
-            };
-            let date_str = item
-                .photo
-                .taken
-                .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
-                .unwrap_or_else(|| "—".to_string());
-            let size_kb = item.photo.size / 1024;
-            Row::new(vec![
-                Cell::from(check).style(check_style),
-                Cell::from(item.photo.filename.as_str()).style(Style::default().fg(Color::White)),
-                Cell::from(format!("{} KB", size_kb)).style(Style::default().fg(DIM)),
-                Cell::from(date_str).style(Style::default().fg(DIM)),
-            ])
-        })
-        .collect();
+        let rows: Vec<Row> = visible
+            .iter()
+            .map(|&idx| {
+                let item = &items[idx];
+                let check = if item.selected { "☑" } else { "☐" };
+                let check_style = if item.selected {
+                    Style::default().fg(OK)
+                } else {
+                    Style::default().fg(DIM)
+                };
+                let date_str = item
+                    .photo
+                    .taken
+                    .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_else(|| "—".to_string());
+                let size_kb = item.photo.size / 1024;
+                let (kind_str, kind_style) = match item.photo.kind {
+                    MediaKind::Image => ("IMG", Style::default().fg(DIM)),
+                    MediaKind::Video => ("VID", Style::default().fg(Color::Yellow)),
+                };
+                Row::new(vec![
+                    Cell::from(check).style(check_style),
+                    Cell::from(item.photo.filename.as_str()).style(Style::default().fg(Color::White)),
+                    Cell::from(kind_str).style(kind_style),
+                    Cell::from(format!("{} KB", size_kb)).style(Style::default().fg(DIM)),
+                    Cell::from(date_str).style(Style::default().fg(DIM)),
+                ])
+            })
+            .collect();
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(3),
-            Constraint::Min(20),
-            Constraint::Length(12),
-            Constraint::Length(18),
-        ],
-    )
-    .header(header)
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(ACCENT)),
-    )
-    .row_highlight_style(Style::default().bg(HIGHLIGHT_BG).add_modifier(Modifier::BOLD))
-    .highlight_symbol("▶ ");
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Length(3),
+                Constraint::Min(20),
+                Constraint::Length(5),
+                Constraint::Length(12),
+                Constraint::Length(18),
+            ],
+        )
+        .header(header)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(ACCENT)),
+        )
+        .row_highlight_style(Style::default().bg(HIGHLIGHT_BG).add_modifier(Modifier::BOLD))
+        .highlight_symbol("▶ ");
 
-    f.render_stateful_widget(table, chunks[1], table_state);
+        f.render_stateful_widget(table, chunks[1], table_state);
+    }
 
     // Help bar
+    let filter_hint = match filter {
+        MediaFilter::All => "v videos only   p photos only",
+        MediaFilter::Photos => "v videos only   p all items",
+        MediaFilter::Videos => "v all items   p photos only",
+    };
     f.render_widget(
-        Paragraph::new(
-            "  ↑/↓ navigate   Space toggle   a select all/none   o deselect older   r rename   Enter confirm   q quit",
-        )
+        Paragraph::new(format!(
+            "  ↑/↓ navigate   Space toggle   a select all/none   {}   o deselect older   r rename   Enter confirm   q quit",
+            filter_hint,
+        ))
         .style(Style::default().fg(DIM)),
         chunks[2],
     );
+}
+
+/// Keep a table/list selection inside `len` after the visible row set changed.
+fn clamp_selection(state: &mut TableState, len: usize) {
+    if len == 0 {
+        state.select(None);
+    } else {
+        let i = state.selected().unwrap_or(0).min(len - 1);
+        state.select(Some(i));
+    }
 }
 
 // ── Destination input screen ──────────────────────────────────────────────────

@@ -286,22 +286,27 @@ fn propvariant_to_filetime(pv: &PROPVARIANT) -> Option<i64> {
 
 // ── Content type helpers ──────────────────────────────────────────────────────
 
-pub fn is_image_or_video(guid: &GUID) -> bool {
-    // WPD_CONTENT_TYPE_IMAGE
-    const IMAGE: GUID = GUID::from_values(
-        0xef2107d5,
-        0xa52a,
-        0x4243,
-        [0xa2, 0x6b, 0x62, 0xd4, 0x17, 0x6d, 0x76, 0x03],
-    );
-    // WPD_CONTENT_TYPE_VIDEO
-    const VIDEO: GUID = GUID::from_values(
-        0x9261B03C,
-        0x3D78,
-        0x4519,
-        [0x85, 0xE3, 0x02, 0xC5, 0xE1, 0xF5, 0x0B, 0xB9],
-    );
-    *guid == IMAGE || *guid == VIDEO
+// WPD_CONTENT_TYPE_IMAGE {EF2107D5-A52A-4243-A26B-62D4176D7603}
+const CONTENT_TYPE_IMAGE: GUID = GUID::from_values(
+    0xef2107d5,
+    0xa52a,
+    0x4243,
+    [0xa2, 0x6b, 0x62, 0xd4, 0x17, 0x6d, 0x76, 0x03],
+);
+// WPD_CONTENT_TYPE_VIDEO {9261B03C-3D78-4519-85E3-02C5E1F50BB9}
+const CONTENT_TYPE_VIDEO: GUID = GUID::from_values(
+    0x9261B03C,
+    0x3D78,
+    0x4519,
+    [0x85, 0xE3, 0x02, 0xC5, 0xE1, 0xF5, 0x0B, 0xB9],
+);
+
+pub fn is_image(guid: &GUID) -> bool {
+    *guid == CONTENT_TYPE_IMAGE
+}
+
+pub fn is_video(guid: &GUID) -> bool {
+    *guid == CONTENT_TYPE_VIDEO
 }
 
 // ── File transfer ─────────────────────────────────────────────────────────────

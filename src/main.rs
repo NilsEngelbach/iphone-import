@@ -31,9 +31,11 @@ fn main() -> Result<()> {
 
 fn run(args: Args) -> Result<()> {
     // If no action flags are given, launch the interactive TUI.
-    // Action flags: --count, --since, --list, --dry-run, --list-devices, --debug-tree
+    // Action flags: --count, --since, --photos, --videos, --list, --dry-run, --list-devices, --debug-tree
     let use_cli = args.count.is_some()
         || args.since.is_some()
+        || args.photos
+        || args.videos
         || args.list
         || args.dry_run
         || args.list_devices
@@ -85,6 +87,14 @@ fn run(args: Args) -> Result<()> {
         return Ok(());
     }
 
+    let media = if args.photos {
+        importer::MediaFilter::Photos
+    } else if args.videos {
+        importer::MediaFilter::Videos
+    } else {
+        importer::MediaFilter::All
+    };
+
     let import_args = importer::ImportArgs {
         dest: args.dest,
         count: args.count,
@@ -93,6 +103,7 @@ fn run(args: Args) -> Result<()> {
         list_only: args.list,
         rename: args.rename,
         skip_existing: !args.no_skip,
+        media,
     };
 
     importer::run_import(&device_info.device_id, import_args)

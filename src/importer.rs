@@ -5,6 +5,38 @@ use std::path::PathBuf;
 
 use crate::wpd;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Video,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MediaFilter {
+    #[default]
+    All,
+    Photos,
+    Videos,
+}
+
+impl MediaFilter {
+    pub fn allows(self, kind: MediaKind) -> bool {
+        match self {
+            MediaFilter::All => true,
+            MediaFilter::Photos => kind == MediaKind::Image,
+            MediaFilter::Videos => kind == MediaKind::Video,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MediaFilter::All => "all",
+            MediaFilter::Photos => "photos only",
+            MediaFilter::Videos => "videos only",
+        }
+    }
+}
+
 pub struct ImportArgs {
     pub dest: PathBuf,
     pub count: Option<usize>,
@@ -13,6 +45,7 @@ pub struct ImportArgs {
     pub list_only: bool,
     pub rename: bool,
     pub skip_existing: bool,
+    pub media: MediaFilter,
 }
 
 #[derive(Debug, Clone)]
@@ -21,6 +54,7 @@ pub struct PhotoItem {
     pub filename: String,
     pub size: u64,
     pub taken: Option<DateTime<Utc>>,
+    pub kind: MediaKind,
 }
 
 pub fn run_import(device_id: &str, args: ImportArgs) -> Result<()> {
@@ -34,10 +68,10 @@ pub fn run_import(device_id: &str, args: ImportArgs) -> Result<()> {
 
     // Collect photo items, newest first, up to the limit
     let limit = args.count.unwrap_or(usize::MAX);
-    let items = collect_photos(&content, &dcim_id, limit, args.since.as_ref())?;
+    let items = collect_photos(&content, &dcim_id, limit, args.since.as_ref(), args.media)?;
 
     if items.is_empty() {
-        println!("No photos found matching the criteria.");
+        println!("No items found matching the criteria.");
         return Ok(());
     }
 
@@ -283,31 +317,33 @@ pub fn list_dcim_folders(
     Ok(named)
 }
 
-/// Collect photos from a specific set of folder IDs (by index into a folder list).
-/// `progress_cb(folders_done, folders_total, photos_found)`
+/// Collect media items from a specific set of folder IDs (by index into a folder list).
+/// `progress_cb(folders_done, folders_total, items_found)`
 pub fn collect_photos_from_folders(
     content: &wpd::IPortableDeviceContent,
     folders: &[FolderItem],
     limit: usize,
     since: Option<&NaiveDate>,
+    filter: MediaFilter,
     progress_cb: &mut dyn FnMut(usize, usize, usize),
 ) -> Result<Vec<PhotoItem>> {
-    collect_photos_inner(content, folders, limit, since, progress_cb)
+    collect_photos_inner(content, folders, limit, since, filter, progress_cb)
 }
 
 /// Enumerate DCIM subfolders in reverse-alphabetical order (101APPLE > 100APPLE),
-/// collect photo/video items newest-first, stop when `limit` is reached or all
+/// collect media items newest-first, stop when `limit` is reached or all
 /// items before `since` are exhausted.
 ///
 /// `progress_cb` is called after each folder is processed with
-/// `(folders_done, folders_total, photos_found_so_far)`.
+/// `(folders_done, folders_total, items_found_so_far)`.
 pub fn collect_photos(
     content: &wpd::IPortableDeviceContent,
     dcim_id: &str,
     limit: usize,
     since: Option<&NaiveDate>,
+    filter: MediaFilter,
 ) -> Result<Vec<PhotoItem>> {
-    collect_photos_with_progress(content, dcim_id, limit, since, &mut |_, _, _| {})
+    collect_photos_with_progress(content, dcim_id, limit, since, filter, &mut |_, _, _| {})
 }
 
 pub fn collect_photos_with_progress(
@@ -315,10 +351,11 @@ pub fn collect_photos_with_progress(
     dcim_id: &str,
     limit: usize,
     since: Option<&NaiveDate>,
+    filter: MediaFilter,
     progress_cb: &mut dyn FnMut(usize, usize, usize),
 ) -> Result<Vec<PhotoItem>> {
     let folders = list_dcim_folders(content, dcim_id)?;
-    collect_photos_inner(content, &folders, limit, since, progress_cb)
+    collect_photos_inner(content, &folders, limit, since, filter, progress_cb)
 }
 
 fn collect_photos_inner(
@@ -326,6 +363,7 @@ fn collect_photos_inner(
     named_folders: &[FolderItem],
     limit: usize,
     since: Option<&NaiveDate>,
+    filter: MediaFilter,
     progress_cb: &mut dyn FnMut(usize, usize, usize),
 ) -> Result<Vec<PhotoItem>> {
 
@@ -340,19 +378,18 @@ fn collect_photos_inner(
         for child_id in &children {
             let props = wpd::read_properties(content, child_id).unwrap_or_default();
 
-            let is_media = props
-                .content_type
-                .map(|ct| wpd::is_image_or_video(&ct))
-                .unwrap_or(false);
-
-            if !is_media {
-                continue;
-            }
-
             let filename = props
                 .original_filename
                 .or(props.name)
                 .unwrap_or_else(|| child_id.clone());
+
+            let Some(kind) = classify_media(props.content_type.as_ref(), &filename) else {
+                continue;
+            };
+
+            if !filter.allows(kind) {
+                continue;
+            }
 
             let taken = props.date_taken.map(filetime_to_datetime);
 
@@ -372,6 +409,7 @@ fn collect_photos_inner(
                 filename,
                 size: props.size.unwrap_or(0),
                 taken,
+                kind,
             });
         }
 
@@ -389,6 +427,36 @@ fn collect_photos_inner(
     }
 
     Ok(results)
+}
+
+// ── Media classification ──────────────────────────────────────────────────────
+
+/// Classify an object as image or video. Trusts the WPD content type when it is
+/// a known image/video type; falls back to the file extension otherwise (some
+/// devices report unexpected content types for videos).
+fn classify_media(content_type: Option<&windows::core::GUID>, filename: &str) -> Option<MediaKind> {
+    if let Some(ct) = content_type {
+        if wpd::is_image(ct) {
+            return Some(MediaKind::Image);
+        }
+        if wpd::is_video(ct) {
+            return Some(MediaKind::Video);
+        }
+    }
+    kind_from_extension(filename)
+}
+
+fn kind_from_extension(filename: &str) -> Option<MediaKind> {
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())?;
+    match ext.as_str() {
+        "jpg" | "jpeg" | "png" | "heic" | "heif" | "gif" | "tiff" | "tif" | "bmp" | "dng" => {
+            Some(MediaKind::Image)
+        }
+        "mov" | "mp4" | "m4v" | "avi" | "3gp" => Some(MediaKind::Video),
+        _ => None,
+    }
 }
 
 // ── Utilities ─────────────────────────────────────────────────────────────────
@@ -415,14 +483,18 @@ pub fn renamed_filename(original: &str, taken: Option<DateTime<Utc>>) -> String 
 }
 
 fn print_list(items: &[PhotoItem]) {
-    println!("{:<40} {:>10}  {}", "Filename", "Size", "Date taken");
-    println!("{}", "-".repeat(70));
+    println!("{:<40} {:<5} {:>10}  Date taken", "Filename", "Type", "Size");
+    println!("{}", "-".repeat(75));
     for item in items {
+        let kind_str = match item.kind {
+            MediaKind::Image => "IMG",
+            MediaKind::Video => "VID",
+        };
         let date_str = item
             .taken
             .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
             .unwrap_or_else(|| "unknown".to_string());
         let size_kb = item.size / 1024;
-        println!("{:<40} {:>8} KB  {}", item.filename, size_kb, date_str);
+        println!("{:<40} {:<5} {:>8} KB  {}", item.filename, kind_str, size_kb, date_str);
     }
 }

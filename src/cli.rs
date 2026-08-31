@@ -18,6 +18,14 @@ pub struct Args {
     #[arg(short, long, value_name = "DATE")]
     pub since: Option<NaiveDate>,
 
+    /// Import only photos (exclude videos)
+    #[arg(long, conflicts_with = "videos")]
+    pub photos: bool,
+
+    /// Import only videos (exclude photos)
+    #[arg(long)]
+    pub videos: bool,
+
     /// List what would be imported without copying any files
     #[arg(short, long)]
     pub list: bool,
